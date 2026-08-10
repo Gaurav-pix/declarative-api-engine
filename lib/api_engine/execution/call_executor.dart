@@ -1,0 +1,314 @@
+import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:http_parser/http_parser.dart';
+import '../errors/api_engine_error.dart';
+import '../models/call_definition.dart';
+import '../resolver/execution_context.dart';
+import '../resolver/value_resolver.dart';
+import 'execution_controller.dart';
+
+
+class CallExecutor {
+  final Dio _dio;
+
+  CallExecutor({Dio? dio}) : _dio = dio ?? Dio();
+
+  Future<dynamic> executeRaw({
+    required CallDefinition callDef,
+    required ExecutionContext context,
+    required ExecutionController controller,
+    void Function(double progress)? onProgress,
+  }) async {
+    // 1. Resolve URL, headers, and query parameters
+    final resolvedUrl = ValueResolver.resolve(callDef.url, context) as String;
+    
+    final Map<String, dynamic> resolvedHeaders = {};
+    if (callDef.headers != null) {
+      resolvedHeaders.addAll(
+        ValueResolver.resolve(callDef.headers, context) as Map<String, dynamic>,
+      );
+    }
+
+    final Map<String, dynamic> resolvedQueryParams = {};
+    if (callDef.queryParams != null) {
+      resolvedQueryParams.addAll(
+        ValueResolver.resolve(callDef.queryParams, context) as Map<String, dynamic>,
+      );
+    }
+
+    // 2. Resolve Auth if defined
+    if (callDef.auth != null) {
+      final auth = callDef.auth!;
+      String? token;
+      if (auth.source == 'appInput') {
+        token = context.userInput[auth.key]?.toString();
+      } else if (auth.source == 'appCredential') {
+        token = context.context[auth.key]?.toString();
+      } else if (auth.source == 'serverReference') {
+        token = context.env[auth.key]?.toString();
+      }
+
+      if (token != null && token.isNotEmpty) {
+        if (auth.type == 'bearer') {
+          resolvedHeaders['Authorization'] = 'Bearer $token';
+        } else if (auth.type == 'apiKey') {
+          resolvedHeaders['X-API-Key'] = token;
+        }
+      }
+    }
+
+    // 3. Resolve Request Body
+    dynamic requestData;
+    if (callDef.bodyType == 'json') {
+      if (callDef.body != null) {
+        requestData = ValueResolver.resolve(callDef.body, context);
+      }
+    } else if (callDef.bodyType == 'form') {
+      if (callDef.body != null) {
+        requestData = ValueResolver.resolve(callDef.body, context);
+      }
+    } else if (callDef.bodyType == 'binary') {
+      if (callDef.body != null) {
+        final resolvedPath = ValueResolver.resolve(callDef.body, context) as String?;
+        if (resolvedPath == null || resolvedPath.isEmpty) {
+          throw ApiEngineException(
+            type: 'file',
+            message: 'Failed to resolve filepath for binary upload body.',
+          );
+        }
+        final file = File(resolvedPath);
+        if (!await file.exists()) {
+          throw ApiEngineException(
+            type: 'file',
+            message: 'File not found at path: "$resolvedPath" for binary upload body.',
+          );
+        }
+        requestData = await file.readAsBytes();
+      }
+    } else if (callDef.bodyType == 'multipart') {
+      final Map<String, dynamic> resolvedFields = {};
+      if (callDef.body != null) {
+        resolvedFields.addAll(
+          ValueResolver.resolve(callDef.body, context) as Map<String, dynamic>,
+        );
+      }
+
+      if (callDef.multipartFiles != null) {
+        for (final entry in callDef.multipartFiles!.entries) {
+          final fileKey = entry.key;
+          final fileDef = entry.value;
+          
+          final resolvedPath = ValueResolver.resolve(fileDef.path, context) as String?;
+          if (resolvedPath == null || resolvedPath.isEmpty) {
+            throw ApiEngineException(
+              type: 'file',
+              message: 'Failed to resolve filepath for multipart key: "$fileKey"',
+            );
+          }
+
+          final file = File(resolvedPath);
+          if (!await file.exists()) {
+            throw ApiEngineException(
+              type: 'file',
+              message: 'File not found at path: "$resolvedPath" for key: "$fileKey"',
+            );
+          }
+
+          final resolvedFilename = fileDef.filename != null
+              ? ValueResolver.resolve(fileDef.filename, context) as String?
+              : null;
+          final resolvedMime = fileDef.mimeType != null
+              ? ValueResolver.resolve(fileDef.mimeType, context) as String?
+              : null;
+
+          resolvedFields[fileKey] = await MultipartFile.fromFile(
+            resolvedPath,
+            filename: resolvedFilename,
+            contentType: resolvedMime != null ? MediaType.parse(resolvedMime) : null,
+          );
+        }
+      }
+      requestData = FormData.fromMap(resolvedFields);
+    }
+
+    // 4. Perform Request with Retry Loop
+    final retry = callDef.retry;
+    final int maxAttempts = retry?.maxAttempts ?? 1;
+    final int delayMs = retry?.delayMs ?? 1000;
+    final String backoff = retry?.backoff ?? 'none';
+    final List<int> retryOn = retry?.retryOn ?? const [408, 429, 502, 503, 504];
+
+    int attempt = 0;
+    Response? response;
+
+    while (attempt < maxAttempts) {
+      controller.checkBudget();
+      controller.incrementRequestCount();
+      attempt++;
+
+      try {
+        final options = Options(
+          method: callDef.method,
+          headers: resolvedHeaders,
+          sendTimeout: Duration(milliseconds: callDef.timeoutMs),
+          receiveTimeout: Duration(milliseconds: callDef.timeoutMs),
+          responseType: ResponseType.json,
+        );
+
+        response = await _dio.request(
+          resolvedUrl,
+          data: requestData,
+          queryParameters: resolvedQueryParams,
+          options: options,
+          cancelToken: controller.cancelToken,
+          onSendProgress: (sent, total) {
+            if (onProgress != null && total > 0) {
+              onProgress(sent / total);
+            }
+          },
+        );
+
+        print("[ApiEngine] Response for ${callDef.id}: ${response.statusCode} - ${response.data}");
+
+        break; // Success, break out of loop
+      } on DioException catch (e) {
+        print("[ApiEngine] Request failed for ${callDef.id}: ${e.response?.statusCode} - ${e.response?.data}");
+        if (e.type == DioExceptionType.cancel) {
+          throw ApiEngineException(
+            type: 'cancelled',
+            message: 'Request was cancelled.',
+          );
+        }
+
+        final statusCode = e.response?.statusCode;
+        final bool isRetryableStatus = statusCode != null && retryOn.contains(statusCode);
+        final bool isTimeout = e.type == DioExceptionType.connectionTimeout ||
+            e.type == DioExceptionType.sendTimeout ||
+            e.type == DioExceptionType.receiveTimeout;
+
+        final bool shouldRetry = (isRetryableStatus || isTimeout) && attempt < maxAttempts;
+
+        if (!shouldRetry) {
+          throw _mapDioException(e);
+        }
+
+        // Apply backoff delay
+        int sleepMs = delayMs;
+        if (backoff == 'exponential') {
+          sleepMs = delayMs * (1 << (attempt - 1));
+        } else if (backoff == 'linear') {
+          sleepMs = delayMs * attempt;
+        }
+
+        await Future.delayed(Duration(milliseconds: sleepMs));
+      }
+    }
+
+    if (response == null) {
+      throw ApiEngineException(
+        type: 'network',
+        message: 'No response was returned for call definition ${callDef.id}',
+      );
+    }
+
+    return response.data;
+  }
+
+  static Map<String, dynamic> extractOutputs(dynamic responseBody, Map<String, ExtractDefinition>? extractConfig) {
+    final Map<String, dynamic> extractedOutputs = {};
+    if (extractConfig == null) return extractedOutputs;
+
+    extractConfig.forEach((key, extractDef) {
+      final val = _getValueByPath(responseBody, extractDef.path);
+      if (val == null) {
+        if (extractDef.required) {
+          throw ApiEngineException(
+            type: 'extraction',
+            message: 'Missing required extraction field: "$key" at path "${extractDef.path}"',
+          );
+        }
+        if (extractDef.eq != null || extractDef.inList != null) {
+          extractedOutputs[key] = false;
+        }
+      } else {
+        if (extractDef.eq != null) {
+          extractedOutputs[key] = val.toString() == extractDef.eq.toString();
+        } else if (extractDef.inList != null) {
+          extractedOutputs[key] = extractDef.inList!
+              .map((e) => e.toString().toLowerCase())
+              .contains(val.toString().toLowerCase());
+        } else {
+          extractedOutputs[key] = val;
+        }
+      }
+    });
+
+    return extractedOutputs;
+  }
+
+  Future<Map<String, dynamic>> execute({
+    required CallDefinition callDef,
+    required ExecutionContext context,
+    required ExecutionController controller,
+    void Function(double progress)? onProgress,
+  }) async {
+    final responseBody = await executeRaw(
+      callDef: callDef,
+      context: context,
+      controller: controller,
+      onProgress: onProgress,
+    );
+    return extractOutputs(responseBody, callDef.extract);
+  }
+
+  static dynamic _getValueByPath(dynamic root, String path) {
+    final cleanPath = path.replaceAll('[', '.').replaceAll(']', '');
+    final parts = cleanPath.split('.').where((p) => p.isNotEmpty);
+    
+    dynamic current = root;
+    for (final part in parts) {
+      if (current is Map) {
+        current = current[part];
+      } else if (current is List) {
+        final index = int.tryParse(part);
+        if (index != null && index >= 0 && index < current.length) {
+          current = current[index];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+    return current;
+  }
+
+  ApiEngineException _mapDioException(DioException e) {
+    final statusCode = e.response?.statusCode;
+    final responseBody = e.response?.data;
+
+    if (e.type == DioExceptionType.connectionTimeout ||
+        e.type == DioExceptionType.sendTimeout ||
+        e.type == DioExceptionType.receiveTimeout) {
+      return ApiEngineException(
+        type: 'timeout',
+        message: 'Network request timed out: ${e.message}',
+        retryable: true,
+      );
+    }
+
+    if (statusCode == 401 || statusCode == 403) {
+      return ApiEngineException(
+        type: 'authentication',
+        message: 'Authentication failed with status $statusCode: $responseBody',
+        code: statusCode.toString(),
+      );
+    }
+
+    return ApiEngineException(
+      type: 'http',
+      message: 'HTTP request failed with status $statusCode: $responseBody',
+      code: statusCode?.toString(),
+    );
+  }
+}
