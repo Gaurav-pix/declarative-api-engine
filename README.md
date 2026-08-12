@@ -8,7 +8,7 @@ The API Engine validates, parses, and executes single HTTP calls or complex, mul
 
 ## Directory Structure
 
-The module is completely self-contained within the [api_engine/](file:///g:/Projects/project/ai_tools/lib/api_engine) directory:
+The module is completely self-contained within the [api_engine/](file:///g:/Projects/project/declarative_api_engine/lib/api_engine) directory:
 
 ```text
 lib/api_engine/
@@ -43,7 +43,7 @@ lib/api_engine/
 
 ## Public API & Main Facade
 
-The [ApiEngine](file:///g:/Projects/project/ai_tools/lib/api_engine/api_engine.dart) class serves as the sole entry point for the engine.
+The [ApiEngine](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/api_engine.dart) class serves as the sole entry point for the engine.
 
 ### Constructor
 ```dart
@@ -80,7 +80,7 @@ Future<ExecutionResult> executeCall(
 * **`apiId`**: The registered unique identifier of the target API call.
 * **`userInput` / `context` / `env` / `device`**: Optional state maps providing variables for value resolution.
 * **`cancelToken`**: A `Dio` cancellation token to abort execution.
-* *Returns*: An [ExecutionResult](file:///g:/Projects/project/ai_tools/lib/api_engine/models/execution_result.dart) describing the status (`completed`, `failed`, or `cancelled`), any extracted outputs, and error details.
+* *Returns*: An [ExecutionResult](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/execution_result.dart) describing the status (`completed`, `failed`, or `cancelled`), any extracted outputs, and error details.
 
 #### `executeFlow`
 Executes a multi-step workflow by its identifier.
@@ -97,13 +97,13 @@ Future<ExecutionResult> executeFlow(
 ```
 * **`flowId`**: The registered unique identifier of the target flow.
 * **`onStepProgress`**: Progress callback reporting progress updates (value `0.0` to `1.0`) for active steps.
-* *Returns*: An [ExecutionResult](file:///g:/Projects/project/ai_tools/lib/api_engine/models/execution_result.dart) containing the consolidated outputs of all executed steps.
+* *Returns*: An [ExecutionResult](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/execution_result.dart) containing the consolidated outputs of all executed steps.
 
 ---
 
 ## Configuration Validation & Checking
 
-Before registering calls and flows, the [DefinitionValidator](file:///g:/Projects/project/ai_tools/lib/api_engine/validation/definition_validator.dart) enforces structural and version constraints:
+Before registering calls and flows, the [DefinitionValidator](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/validation/definition_validator.dart) enforces structural and version constraints:
 1. **Schema Check**: Asserting `schemaVersion == 1`.
 2. **Min App Version**: Asserts that `appVersion` meets the `minAppVersion` requirement using standard semantic version parsing rules (rejecting configurations if the application is outdated).
 3. **Integrity Validation**: Verifies that all `apiId` and `flowId` definitions are unique.
@@ -114,7 +114,7 @@ Before registering calls and flows, the [DefinitionValidator](file:///g:/Project
 
 ## Dynamic Value Resolution
 
-The [ValueResolver](file:///g:/Projects/project/ai_tools/lib/api_engine/resolver/value_resolver.dart) evaluates dynamic placeholder expressions recursively inside request parameters, URLs, headers, and request bodies.
+The [ValueResolver](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/resolver/value_resolver.dart) evaluates dynamic placeholder expressions recursively inside request parameters, URLs, headers, and request bodies.
 
 ### Expression Formats
 - **Standard**: `${source.path}` evaluates to a dynamic value (resolves paths in nested maps or list indexes, e.g. `${steps.upload_step.outputs.data.url}`).
@@ -123,7 +123,7 @@ The [ValueResolver](file:///g:/Projects/project/ai_tools/lib/api_engine/resolver
 - **Interpolation**: Placeholders embedded inside static text (e.g., `"Bearer ${context.token}"`) are interpolated into a single string.
 
 ### Variable Sources (Scopes)
-Values are resolved against the following scopes in the [ExecutionContext](file:///g:/Projects/project/ai_tools/lib/api_engine/resolver/execution_context.dart):
+Values are resolved against the following scopes in the [ExecutionContext](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/resolver/execution_context.dart):
 * **`userInput`**: Parameter inputs provided by the caller at execution time.
 * **`context`**: General session state configuration and authentication tokens.
 * **`env`**: Dynamic environment constants or service endpoints.
@@ -142,12 +142,19 @@ If a resolved value resolves to a string representing a valid file path, the res
 
 ## HTTP Request Execution & Extraction (`CallExecutor`)
 
-The [CallExecutor](file:///g:/Projects/project/ai_tools/lib/api_engine/execution/call_executor.dart) executes call targets using `Dio`.
+The [CallExecutor](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/execution/call_executor.dart) executes call targets using `Dio`.
 
-### 1. Authentication Integration
-The `auth` property in [CallDefinition](file:///g:/Projects/project/ai_tools/lib/api_engine/models/call_definition.dart) automatically appends security headers:
-- Resolves token strings from `appInput` (`userInput`), `appCredential` (`context`), or `serverReference` (`env`).
-- Injects a `bearer` token (`Authorization: Bearer <token>`) or `apiKey` (`X-API-Key: <token>`).
+### 1. Authentication Integration & Key Rotation
+The `auth` property in [CallDefinition](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/call_definition.dart) automatically appends security headers and supports key rotation:
+- **Authentication Types**:
+  - `bearer`: Injects `Authorization: Bearer <token>`.
+  - `apiKey`: Injects `X-API-Key: <token>`.
+  - `custom`: Injects a custom header using the specified `headerName` (e.g. `Session-Id: <token>`, `cookie: <token>`).
+- **Sources**: Resolves values from `appInput` (`userInput`), `appCredential` (`context`), or `serverReference` (`env`).
+- **Key Rotation**: If the resolved credential value is a `List` of strings instead of a single `String`, key rotation is automatically enabled.
+  - The engine will attempt to call the API with the first key. If it fails, it will sequentially try the next key in the list.
+  - **Rotation Conditions**: By default, rotation occurs on **any** failure. If `rotateOn` (a list of status codes) is specified inside the `auth` block, rotation only triggers for those specific status codes.
+  - **Key Retaining in Flows**: If a key succeeds in a flow step, subsequent steps in the same flow referencing that same credential will directly use the successful key without repeating failed keys.
 
 ### 2. Request Payloads (`bodyType`)
 - `none`: Sends an empty body.
@@ -157,7 +164,7 @@ The `auth` property in [CallDefinition](file:///g:/Projects/project/ai_tools/lib
 - `multipart`: Compiles form parameters under `fields`, and streams files listed under `files` directly from disk using `MultipartFile.fromFile` to prevent high-memory usage.
 
 ### 3. HTTP Retry Rules
-Under [RetryDefinition](file:///g:/Projects/project/ai_tools/lib/api_engine/models/retry_definition.dart), requests are retried on timeouts or matching status codes (e.g. `408`, `429`, `502`, `503`, `504`):
+Under [RetryDefinition](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/retry_definition.dart), requests are retried on timeouts or matching status codes (e.g. `408`, `429`, `502`, `503`, `504`):
 - Retries sleep using `linear` (`delayMs * attempt`), `exponential` (`delayMs * 2^(attempt-1)`), or `none` backoff strategies.
 
 ### 4. Output Extraction
@@ -172,21 +179,21 @@ Standard HTTP responses are filtered into normalized variables based on extracti
 
 ## Workflow Orchestration (`FlowExecutor`)
 
-The [FlowExecutor](file:///g:/Projects/project/ai_tools/lib/api_engine/execution/flow_executor.dart) processes step arrays sequentially:
+The [FlowExecutor](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/execution/flow_executor.dart) processes step arrays sequentially:
 
 ### 1. Step Input Validation
-Validates that input parameters meet [InputDefinition](file:///g:/Projects/project/ai_tools/lib/api_engine/models/input_definition.dart) constraints:
+Validates that input parameters meet [InputDefinition](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/input_definition.dart) constraints:
 - Matches types: `string`, `number`, `boolean`, `file`.
 - Enforces boundary restrictions: `min`/`max` values and `minLength`/`maxLength` bounds.
 - Fills missing optional variables with configured `default` parameters.
 
 ### 2. Step Conditions
-Steps can run conditionally by specifying a `condition` ([ConditionDefinition](file:///g:/Projects/project/ai_tools/lib/api_engine/models/condition_definition.dart)):
+Steps can run conditionally by specifying a `condition` ([ConditionDefinition](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/condition_definition.dart)):
 - Supported operators: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `exists`, `notExists`, `contains`, and logical nested operations `and`, `or`, and `not`.
 - If a condition evaluates to false, the step is skipped and execution proceeds.
 
 ### 3. Step Polling loops
-If a step contains a `poll` config ([PollDefinition](file:///g:/Projects/project/ai_tools/lib/api_engine/models/poll_definition.dart)), the executor runs in a sub-loop:
+If a step contains a `poll` config ([PollDefinition](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/models/poll_definition.dart)), the executor runs in a sub-loop:
 - It makes the target HTTP request, stores the response under the `poll` context scope, and tests the `stopCondition`.
 - It repeats the cycle, applying linear/exponential backoff, until the stop condition evaluates to true or `maxAttempts` is reached.
 
@@ -200,7 +207,7 @@ If a step fails, the executor behaves according to the step's `onFailure` strate
 
 ## Execution Budgets & Cancellation
 
-The [ExecutionController](file:///g:/Projects/project/ai_tools/lib/api_engine/execution/execution_controller.dart) manages system resources during runtime:
+The [ExecutionController](file:///g:/Projects/project/declarative_api_engine/lib/api_engine/execution/execution_controller.dart) manages system resources during runtime:
 - **Time budget**: Compares execution duration against `maxDurationMs`. Exceeding the duration raises an `executionTimeout` error.
 - **Request budget**: Tracks total HTTP calls (including retries, polls, and authentication checks). Exceeding `maxHttpRequests` raises a `requestLimit` error.
 - **Cancellation**: Supports a `CancelToken`. Calling `cancel()` interrupts all active requests, file uploads, retry delays, and halts step execution.
