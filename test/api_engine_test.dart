@@ -286,6 +286,271 @@ void main() {
       }
     });
   });
+
+  group('Key Rotation Tests', () {
+    late ApiEngine engine;
+    final List<String> apiKeysUsedInStep2 = [];
+
+    final keyRotationTestConfig = {
+      'schemaVersion': 1,
+      'configVersion': 1,
+      'minAppVersion': '1.0.0',
+      'definitions': [
+        {
+          'type': 'call',
+          'apiId': 'rotate_default',
+          'method': 'GET',
+          'url': 'https://api.test.com/rotate',
+          'auth': {
+            'type': 'apiKey',
+            'source': 'appInput',
+            'key': 'apiKeys',
+          },
+          'extract': {'success': 'success'},
+        },
+        {
+          'type': 'call',
+          'apiId': 'rotate_custom',
+          'method': 'GET',
+          'url': 'https://api.test.com/rotate-custom',
+          'auth': {
+            'type': 'apiKey',
+            'source': 'appInput',
+            'key': 'apiKeys',
+            'rotateOn': [401],
+          },
+          'extract': {'success': 'success'},
+        },
+        {
+          'type': 'call',
+          'apiId': 'rotate_custom_header',
+          'method': 'GET',
+          'url': 'https://api.test.com/rotate-custom-header',
+          'auth': {
+            'type': 'custom',
+            'headerName': 'Session-Id',
+            'source': 'appInput',
+            'key': 'sessionTokens',
+          },
+          'extract': {'success': 'success'},
+        },
+        {
+          'type': 'call',
+          'apiId': 'step_one',
+          'method': 'GET',
+          'url': 'https://api.test.com/step1',
+          'auth': {
+            'type': 'apiKey',
+            'source': 'appInput',
+            'key': 'apiKeys',
+          },
+          'extract': {'step1Val': 'val'},
+        },
+        {
+          'type': 'call',
+          'apiId': 'step_two',
+          'method': 'GET',
+          'url': 'https://api.test.com/step2',
+          'auth': {
+            'type': 'apiKey',
+            'source': 'appInput',
+            'key': 'apiKeys',
+          },
+          'extract': {'step2Val': 'val'},
+        },
+        {
+          'type': 'flow',
+          'flowId': 'rotation_flow',
+          'steps': [
+            {'stepId': 's1', 'apiId': 'step_one'},
+            {'stepId': 's2', 'apiId': 'step_two'},
+          ],
+        },
+      ],
+    };
+
+    setUp(() {
+      apiKeysUsedInStep2.clear();
+      final dio = Dio();
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            final apiKey = options.headers['X-API-Key'] as String?;
+            final sessionId = options.headers['Session-Id'] as String?;
+
+            void rejectWithStatus(int status, String message) {
+              handler.reject(DioException(
+                requestOptions: options,
+                type: DioExceptionType.badResponse,
+                response: Response(
+                  requestOptions: options,
+                  data: message,
+                  statusCode: status,
+                ),
+              ));
+            }
+
+            if (options.path.contains('/rotate-custom-header')) {
+              if (sessionId == 'sess_invalid') {
+                rejectWithStatus(401, 'Unauthorized');
+              } else if (sessionId == 'sess_valid') {
+                handler.resolve(Response(
+                  requestOptions: options,
+                  data: {'success': true},
+                  statusCode: 200,
+                ));
+              } else {
+                rejectWithStatus(403, 'Forbidden');
+              }
+            } else if (options.path.contains('/rotate-custom')) {
+              if (apiKey == 'key_invalid_401') {
+                rejectWithStatus(401, 'Unauthorized');
+              } else if (apiKey == 'key_invalid_500') {
+                rejectWithStatus(500, 'Server Error');
+              } else if (apiKey == 'key_valid') {
+                handler.resolve(Response(
+                  requestOptions: options,
+                  data: {'success': true},
+                  statusCode: 200,
+                ));
+              } else {
+                rejectWithStatus(403, 'Forbidden');
+              }
+            } else if (options.path.contains('/rotate')) {
+              if (apiKey == 'key_invalid') {
+                rejectWithStatus(500, 'Server Error');
+              } else if (apiKey == 'key_valid') {
+                handler.resolve(Response(
+                  requestOptions: options,
+                  data: {'success': true},
+                  statusCode: 200,
+                ));
+              } else {
+                rejectWithStatus(403, 'Forbidden');
+              }
+            } else if (options.path.contains('/step1')) {
+              if (apiKey == 'key_invalid') {
+                rejectWithStatus(401, 'Unauthorized');
+              } else if (apiKey == 'key_valid') {
+                handler.resolve(Response(
+                  requestOptions: options,
+                  data: {'val': 'success1'},
+                  statusCode: 200,
+                ));
+              }
+            } else if (options.path.contains('/step2')) {
+              if (apiKey != null) {
+                apiKeysUsedInStep2.add(apiKey);
+              }
+              if (apiKey == 'key_invalid') {
+                rejectWithStatus(401, 'Unauthorized');
+              } else if (apiKey == 'key_valid') {
+                handler.resolve(Response(
+                  requestOptions: options,
+                  data: {'val': 'success2'},
+                  statusCode: 200,
+                ));
+              }
+            } else {
+              handler.reject(DioException(requestOptions: options, message: 'Unhandled mock path'));
+            }
+          },
+        ),
+      );
+
+      engine = ApiEngine(dio: dio);
+      engine.initialize(jsonPayload: keyRotationTestConfig, appVersion: '1.0.0');
+    });
+
+    test('Single Call Rotation - Defaults to rotating on any error (e.g. 500)', () async {
+      final result = await engine.executeCall(
+        'rotate_default',
+        userInput: {
+          'apiKeys': ['key_invalid', 'key_valid'],
+        },
+      );
+
+      expect(result.status, equals('completed'));
+      expect(result.outputs['success'], equals(true));
+    });
+
+    test('Single Call Rotation - Custom rotateOn rotates on 401', () async {
+      final result = await engine.executeCall(
+        'rotate_custom',
+        userInput: {
+          'apiKeys': ['key_invalid_401', 'key_valid'],
+        },
+      );
+
+      expect(result.status, equals('completed'));
+      expect(result.outputs['success'], equals(true));
+    });
+
+    test('Single Call Rotation - Custom header rotation works', () async {
+      final result = await engine.executeCall(
+        'rotate_custom_header',
+        userInput: {
+          'sessionTokens': ['sess_invalid', 'sess_valid'],
+        },
+      );
+
+      expect(result.status, equals('completed'));
+      expect(result.outputs['success'], equals(true));
+    });
+
+    test('Single Call Rotation - Custom rotateOn fails immediately on non-listed code (500)', () async {
+      final result = await engine.executeCall(
+        'rotate_custom',
+        userInput: {
+          'apiKeys': ['key_invalid_500', 'key_valid'],
+        },
+      );
+
+      expect(result.status, equals('failed'));
+      expect(result.error?.type, equals('http'));
+      expect(result.error?.message, contains('500'));
+    });
+
+    test('Flow Rotation & Key Retaining - Step 2 uses Step 1 successful key immediately', () async {
+      final result = await engine.executeFlow(
+        'rotation_flow',
+        userInput: {
+          'apiKeys': ['key_invalid', 'key_valid'],
+        },
+      );
+
+      expect(result.status, equals('completed'));
+      expect(result.outputs['step1Val'], equals('success1'));
+      expect(result.outputs['step2Val'], equals('success2'));
+
+      // Check that Step 2 ONLY attempted with 'key_valid' and never tried 'key_invalid'
+      expect(apiKeysUsedInStep2, equals(['key_valid']));
+    });
+
+    test('Exhaustion - Fails with final error if all keys in list fail', () async {
+      final result = await engine.executeCall(
+        'rotate_default',
+        userInput: {
+          'apiKeys': ['key_invalid', 'key_invalid_other'],
+        },
+      );
+
+      expect(result.status, equals('failed'));
+      expect(result.error?.type, equals('authentication'));
+    });
+
+    test('Backward Compatibility - Works with single string key', () async {
+      final result = await engine.executeCall(
+        'rotate_default',
+        userInput: {
+          'apiKeys': 'key_valid',
+        },
+      );
+
+      expect(result.status, equals('completed'));
+      expect(result.outputs['success'], equals(true));
+    });
+  });
 }
 
 class DioMediaTypeHelper {

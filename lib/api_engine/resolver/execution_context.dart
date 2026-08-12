@@ -5,6 +5,7 @@ class ExecutionContext {
   final Map<String, dynamic> device;
   final Map<String, Map<String, dynamic>> steps; // Maps stepId -> {'outputs': Map}
   Map<String, dynamic>? poll; // Maps 'response' -> decoded body (e.g. Map or List)
+  final Map<String, int> activeKeyIndices = {}; // Maps "source.key" -> active key index
 
   ExecutionContext({
     Map<String, dynamic>? userInput,

@@ -30,17 +30,31 @@ class ExtractDefinition {
 }
 
 class AuthDefinition {
-  final String type; // bearer, apiKey
+  final String type; // bearer, apiKey, custom
   final String source; // appInput, appCredential, serverReference
   final String key;
+  final List<int>? rotateOn;
+  final String? headerName;
 
-  AuthDefinition({required this.type, required this.source, required this.key});
+  AuthDefinition({
+    required this.type,
+    required this.source,
+    required this.key,
+    this.rotateOn,
+    this.headerName,
+  });
 
   factory AuthDefinition.fromJson(Map<String, dynamic> json) {
+    List<int>? parsedRotateOn;
+    if (json['rotateOn'] is List) {
+      parsedRotateOn = (json['rotateOn'] as List).map((e) => e as int).toList();
+    }
     return AuthDefinition(
       type: json['type'] as String? ?? '',
       source: json['source'] as String? ?? '',
       key: json['key'] as String? ?? '',
+      rotateOn: parsedRotateOn,
+      headerName: json['headerName'] as String?,
     );
   }
 }

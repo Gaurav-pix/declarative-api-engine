@@ -19,6 +19,95 @@ class CallExecutor {
     required ExecutionController controller,
     void Function(double progress)? onProgress,
   }) async {
+    final auth = callDef.auth;
+    dynamic rawTokenVal;
+    if (auth != null) {
+      if (auth.source == 'appInput') {
+        rawTokenVal = context.userInput[auth.key];
+      } else if (auth.source == 'appCredential') {
+        rawTokenVal = context.context[auth.key];
+      } else if (auth.source == 'serverReference') {
+        rawTokenVal = context.env[auth.key];
+      }
+    }
+
+    if (auth != null && rawTokenVal is List && rawTokenVal.isNotEmpty) {
+      final keyList = rawTokenVal;
+      final String lookupKey = '${auth.source}.${auth.key}';
+      int activeIdx = context.activeKeyIndices[lookupKey] ?? 0;
+      if (activeIdx < 0 || activeIdx >= keyList.length) {
+        activeIdx = 0;
+      }
+
+      final int originalStartIdx = activeIdx;
+      ApiEngineException? lastError;
+
+      for (int i = 0; i < keyList.length; i++) {
+        final int currentIdx = (originalStartIdx + i) % keyList.length;
+        final String currentToken = keyList[currentIdx].toString();
+
+        try {
+          final result = await _executeRawWithToken(
+            callDef: callDef,
+            context: context,
+            controller: controller,
+            onProgress: onProgress,
+            token: currentToken,
+          );
+          // Store successful index
+          context.activeKeyIndices[lookupKey] = currentIdx;
+          return result;
+        } on ApiEngineException catch (e) {
+          lastError = e;
+          final statusCode = int.tryParse(e.code ?? '');
+          final bool shouldRotate = _shouldRotateOnError(auth.rotateOn, statusCode, e);
+          if (shouldRotate && i < keyList.length - 1) {
+            print('[ApiEngine] Key rotation triggered for ${callDef.id} on index $currentIdx. Trying next key.');
+            // Update active index to next candidate
+            context.activeKeyIndices[lookupKey] = (currentIdx + 1) % keyList.length;
+            continue;
+          } else {
+            rethrow;
+          }
+        }
+      }
+      if (lastError != null) {
+        throw lastError;
+      }
+    }
+
+    // Default / Single key case
+    String? token;
+    if (auth != null) {
+      token = rawTokenVal?.toString();
+    }
+    return _executeRawWithToken(
+      callDef: callDef,
+      context: context,
+      controller: controller,
+      onProgress: onProgress,
+      token: token,
+    );
+  }
+
+  bool _shouldRotateOnError(List<int>? rotateOn, int? statusCode, ApiEngineException e) {
+    if (rotateOn != null) {
+      if (statusCode != null && rotateOn.contains(statusCode)) {
+        return true;
+      }
+      return false;
+    }
+    // Default: rotate on any failure
+    return true;
+  }
+
+  Future<dynamic> _executeRawWithToken({
+    required CallDefinition callDef,
+    required ExecutionContext context,
+    required ExecutionController controller,
+    void Function(double progress)? onProgress,
+    String? token,
+  }) async {
     // 1. Resolve URL, headers, and query parameters
     final resolvedUrl = ValueResolver.resolve(callDef.url, context) as String;
     
@@ -36,24 +125,15 @@ class CallExecutor {
       );
     }
 
-    // 2. Resolve Auth if defined
-    if (callDef.auth != null) {
+    // 2. Resolve Auth if defined and token is available
+    if (callDef.auth != null && token != null && token.isNotEmpty) {
       final auth = callDef.auth!;
-      String? token;
-      if (auth.source == 'appInput') {
-        token = context.userInput[auth.key]?.toString();
-      } else if (auth.source == 'appCredential') {
-        token = context.context[auth.key]?.toString();
-      } else if (auth.source == 'serverReference') {
-        token = context.env[auth.key]?.toString();
-      }
-
-      if (token != null && token.isNotEmpty) {
-        if (auth.type == 'bearer') {
-          resolvedHeaders['Authorization'] = 'Bearer $token';
-        } else if (auth.type == 'apiKey') {
-          resolvedHeaders['X-API-Key'] = token;
-        }
+      if (auth.type == 'bearer') {
+        resolvedHeaders['Authorization'] = 'Bearer $token';
+      } else if (auth.type == 'apiKey') {
+        resolvedHeaders['X-API-Key'] = token;
+      } else if (auth.type == 'custom' && auth.headerName != null && auth.headerName!.isNotEmpty) {
+        resolvedHeaders[auth.headerName!] = token;
       }
     }
 
