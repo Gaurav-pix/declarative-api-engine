@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http_parser/http_parser.dart';
 import '../errors/api_engine_error.dart';
 import '../models/call_definition.dart';
@@ -7,6 +8,10 @@ import '../resolver/execution_context.dart';
 import '../resolver/value_resolver.dart';
 import 'execution_controller.dart';
 
+/// Logs only in debug builds; release builds print nothing.
+void _log(String message) {
+  if (kDebugMode) debugPrint('[ApiEngine] $message');
+}
 
 class CallExecutor {
   final Dio _dio;
@@ -62,7 +67,7 @@ class CallExecutor {
           final statusCode = int.tryParse(e.code ?? '');
           final bool shouldRotate = _shouldRotateOnError(auth.rotateOn, statusCode, e);
           if (shouldRotate && i < keyList.length - 1) {
-            print('[ApiEngine] Key rotation triggered for ${callDef.id} on index $currentIdx. Trying next key.');
+            _log('Key rotation triggered for ${callDef.id} on index $currentIdx. Trying next key.');
             // Update active index to next candidate
             context.activeKeyIndices[lookupKey] = (currentIdx + 1) % keyList.length;
             continue;
@@ -248,11 +253,11 @@ class CallExecutor {
           },
         );
 
-        print("[ApiEngine] Response for ${callDef.id}: ${response.statusCode} - ${response.data}");
+        _log("Response for ${callDef.id}: ${response.statusCode} - ${response.data}");
 
         break; // Success, break out of loop
       } on DioException catch (e) {
-        print("[ApiEngine] Request failed for ${callDef.id}: ${e.response?.statusCode} - ${e.response?.data}");
+        _log("Request failed for ${callDef.id}: ${e.response?.statusCode} - ${e.response?.data}");
         if (e.type == DioExceptionType.cancel) {
           throw ApiEngineException(
             type: 'cancelled',
